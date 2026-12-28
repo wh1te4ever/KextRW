@@ -4,6 +4,7 @@
 #include <mach/mach.h>
 #include <IOKit/IOKitLib.h>
 #include <mach-o/loader.h>
+#include <sys/sysctl.h>
 
 #define STATIC_KERNEL_BASE (0xFFFFFE0007004000)
 
@@ -180,25 +181,44 @@ int kwritebuf(uint64_t addr, void *buf, size_t len)
     return kextrw_kwrite(gClient, buf, addr, len);
 }
 
-static uint64_t xpaci(uint64_t pointer)
+uint64_t xpaci(uint64_t pointer)
 {
 	asm("xpaci %[value]\n" : [value] "+r"(pointer));
 	return pointer;
 }
 
+bool is_mie_enabled(void) {
+    int ret = 0;
+    size_t len = sizeof(ret);
+    return sysctlbyname("hw.optional.arm.FEAT_MTE", &ret, &len, NULL, 0) == 0 && ret == 1;
+}
+
+#define MTE_TAG_SHIFT                56
+#define MTE_TAG_MASK                 (0xFULL << MTE_TAG_SHIFT)
 uint64_t kreadptr(uint64_t addr)
 {
+    if(is_mie_enabled()) {
+        addr = kread64(addr);
+        uint64_t tag = addr & MTE_TAG_MASK;
+	    return (xpaci(addr) & ~MTE_TAG_MASK) | tag; 
+    }
     return xpaci(kread64(addr));
 }
 
-// macOS 15.3 KDK, ipc_entry_lookup
-uint64_t kreadptr_smr(uint64_t addr)
+// Tuned smr_base and t1sz_boot for Mac17,3 / macOS 27.2.1;
+uint64_t kread_smrptr(uint64_t va)
 {
-    uint64_t ptr = kreadptr(addr);
-    if ((ptr & 0x400000000000LL) != 0) {
-        return ptr & 0xFFFFFFFFFFFFFFE0LL;
+    uint64_t value = kreadptr(va);
+
+    uint64_t smr_base = 2;
+    uint64_t t1sz_boot = 0x11;
+
+    uint64_t bits = (smr_base << (62-t1sz_boot));   // (2 << 62-0x11) = 0x400000000000
+    
+    if((value & bits) == 0) {
+        return ((value & (0xFFFFFFFFFFFFC000LL & ~bits)) | bits);
     }
-    return ptr;
+    return (value & 0xFFFFFFFFFFFFFFE0);
 }
 
 /* Physical read/write */
@@ -324,4 +344,47 @@ uint64_t get_kernel_base()
     gKernelSlide = kernelBase - STATIC_KERNEL_BASE;
 
     return kernelBase;
+}
+
+void khexdump(uint64_t addr, size_t size) {
+    void *data = malloc(size);
+    
+    for (size_t off = 0; off < size; off += 8) {
+        uint64_t val = kread64(addr + off);
+        size_t chunk = (size - off >= 8) ? 8 : (size - off);
+        memcpy((uint8_t *)data + off, &val, chunk);
+    }
+    
+    char ascii[17];
+    size_t i, j;
+    ascii[16] = '\0';
+    for (i = 0; i < size; ++i) {
+        if ((i % 16) == 0)
+        {
+            printf("[0x%016llx+0x%03zx] ", addr, i);
+        }
+        
+        printf("%02X ", ((unsigned char*)data)[i]);
+        if (((unsigned char*)data)[i] >= ' ' && ((unsigned char*)data)[i] <= '~') {
+            ascii[i % 16] = ((unsigned char*)data)[i];
+        } else {
+            ascii[i % 16] = '.';
+        }
+        if ((i+1) % 8 == 0 || i+1 == size) {
+            printf(" ");
+            if ((i+1) % 16 == 0) {
+                printf("|  %s \n", ascii);
+            } else if (i+1 == size) {
+                ascii[(i+1) % 16] = '\0';
+                if ((i+1) % 16 <= 8) {
+                    printf(" ");
+                }
+                for (j = (i+1) % 16; j < 16; ++j) {
+                    printf("   ");
+                }
+                printf("|  %s \n", ascii);
+            }
+        }
+    }
+    free(data);
 }

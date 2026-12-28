@@ -15,6 +15,7 @@ endif
 .PHONY: all clean lib build tests install
 
 all: $(TARGET).kext/Contents/_CodeSignature/CodeResources lib tests
+	sudo chown -R 0:0 $(TARGET).kext
 
 $(TARGET).kext/Contents/MacOS/$(TARGET): $(SRC)/*.S $(SRC)/*.cpp $(SRC)/*.h | $(TARGET).kext/Contents/MacOS
 	$(CXX) -arch arm64e -o $@ $(SRC)/*.S $(SRC)/*.cpp $(CXX_FLAGS)
